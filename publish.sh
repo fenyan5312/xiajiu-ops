@@ -23,5 +23,10 @@ if git diff --cached --quiet; then
   exit 0
 fi
 git commit -q -m "$MSG"
-git push -q origin HEAD
+if ! git push -q origin HEAD 2>/dev/null; then
+  echo '推送失败。' >&2
+  echo '  - 在 Windows 侧执行（或在 Git Bash 里跑）：本脚本会使用系统凭据' >&2
+  echo '  - 在 WSL 里：先 gh auth setup-git 或配置 credential.helper，否则没有凭据' >&2
+  exit 1
+fi
 echo "已推送：$(git remote get-url origin)  $(git log --oneline -1)"
