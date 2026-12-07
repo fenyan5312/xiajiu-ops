@@ -1,0 +1,576 @@
+#!/usr/bin/env bash
+# 筱玖运维助手 V1.0 — 统一服务器运维 CLI（源码工程名 ops-toolkit）
+#
+# 设计原则（与上游"复制一行命令执行"的用法不同）：
+#   1. 默认只读：任何修改系统的动作都必须显式 --apply；--dry-run 可强制回到只读。
+#   2. 统一入口：一个 ops 命令带子命令，不需要记三个脚本名。
+#   3. 全程留痕：每次执行都追加到 OPS_LOG_DIR/ops-YYYYMMDD.log（--no-log 关闭）。
+#   4. 不藏私：help 明写每个命令"只读/会改系统"，不再靠猜。
+set -uo pipefail
+
+# ---------------------------------------------------------------- 定位自身
+ops_resolve_home() {
+  local src dir
+  src=${BASH_SOURCE[0]}
+  if readlink -f -- / >/dev/null 2>&1; then
+    src=$(readlink -f -- "$src")
+  fi
+  dir=$(cd -- "$(dirname -- "$src")" && pwd -P) || return 1
+  (cd -- "$dir/.." && pwd -P)
+}
+
+OPS_HOME=${OPS_HOME:-$(ops_resolve_home)} || { echo 'ops: 无法定位安装目录' >&2; exit 1; }
+LIBEXEC=$OPS_HOME/libexec
+OPS_VERSION=$(cat "$OPS_HOME/VERSION" 2>/dev/null || echo unknown)
+
+# ---------------------------------------------------------------- 配置
+OPS_CONF_FILE=''
+for candidate in "${OPS_CONF:-}" /etc/xiajiu-ops/ops.conf "$OPS_HOME/etc/ops.conf" \
+                 "${XDG_CONFIG_HOME:-$HOME/.config}/xiajiu-ops/ops.conf"; do
+  if [ -n "$candidate" ] && [ -r "$candidate" ]; then
+    # shellcheck disable=SC1090
+    . "$candidate"
+    OPS_CONF_FILE=$candidate
+    break
+  fi
+done
+OPS_STATE_DIR=${OPS_STATE_DIR:-/var/lib/xiajiu-ops}
+OPS_LOG_DIR=${OPS_LOG_DIR:-/var/log/xiajiu-ops}
+OPS_LOG=${OPS_LOG:-1}
+OPS_DEFAULT_DIR=${OPS_DEFAULT_DIR:-/www}
+OPS_MIRROR_SOURCE=${OPS_MIRROR_SOURCE:-auto}
+
+# ---------------------------------------------------------------- 输出
+say()  { printf '%s\n' "$*"; }
+warn() { printf '注意：%s\n' "$*" >&2; }
+die()  { printf 'ops: %s\n' "$*" >&2; exit 2; }
+hr()   { printf '%s\n' '------------------------------------------------------------'; }
+
+# ---------------------------------------------------------------- 日志层
+OPS_LOGGING=0
+OPS_LOG_FILE=''
+prepare_log() {
+  [ "${OPS_LOG:-1}" = 1 ] || return 0
+  local day
+  day=$(date +%Y%m%d 2>/dev/null || echo unknown)
+  OPS_LOG_FILE=${OPS_LOG_DIR%/}/ops-$day.log
+  if ! mkdir -p -- "$OPS_LOG_DIR" 2>/dev/null || [ ! -w "$OPS_LOG_DIR" ]; then
+    OPS_LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/xiajiu-ops/log"
+    OPS_LOG_FILE=$OPS_LOG_DIR/ops-$day.log
+    mkdir -p -- "$OPS_LOG_DIR" 2>/dev/null || { OPS_LOGGING=0; return 0; }
+  fi
+  OPS_LOGGING=1
+}
+
+mark() {
+  [ "$OPS_LOGGING" = 1 ] || return 0
+  printf '\n[%s] user=%s cwd=%s :: %s\n' \
+    "$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo '?')" \
+    "$(id -un 2>/dev/null || echo '?')" "$PWD" "$*" >>"$OPS_LOG_FILE"
+}
+
+# 执行引擎：输出同时进日志。stdin 不动，所以引擎的 /dev/tty 确认仍然可用。
+run() {
+  local rc
+  if [ "$OPS_LOGGING" = 1 ] && [ "${OPS_LOG:-1}" = 1 ]; then
+    "$@" 2>&1 | tee -a -- "$OPS_LOG_FILE"
+    rc=${PIPESTATUS[0]}
+  else
+    "$@"
+    rc=$?
+  fi
+  return "$rc"
+}
+
+# ---------------------------------------------------------------- 引擎
+ENGINE_TOOLS=$LIBEXEC/ops-tools.sh
+ENGINE_MIRROR=$LIBEXEC/ops-mirror.sh
+ENGINE_GROW=$LIBEXEC/ops-disk-grow.sh
+ENGINE_NETQ=$LIBEXEC/ops-netq.sh
+ENGINE_IPQ=$LIBEXEC/ops-ipq.sh
+ENGINE_BENCH=$LIBEXEC/ops-bench.py
+
+# 找 python3：配置优先，其次 python3，最后 CentOS 7 的 platform-python
+ops_python() {
+  if [ -n "${OPS_PYTHON:-}" ] && [ -x "${OPS_PYTHON}" ]; then printf '%s' "$OPS_PYTHON"; return 0; fi
+  if command -v python3 >/dev/null 2>&1; then command -v python3; return 0; fi
+  if [ -x /usr/libexec/platform-python ]; then printf '%s' /usr/libexec/platform-python; return 0; fi
+  return 1
+}
+
+require_engines() {
+  local f
+  for f in "$ENGINE_TOOLS" "$ENGINE_MIRROR" "$ENGINE_GROW" "$ENGINE_NETQ" "$ENGINE_IPQ" "$ENGINE_BENCH"; do
+    [ -r "$f" ] || die "引擎缺失：$f（先在安装目录执行 ./build.sh）"
+    [ -x "$f" ] || chmod +x -- "$f" 2>/dev/null || die "引擎不可执行：$f"
+  done
+}
+
+require_linux() {
+  [ "$(uname -s 2>/dev/null)" = Linux ] || die "本工具只面向 Linux 服务器；当前为 $(uname -s 2>/dev/null)"
+}
+
+# ---------------------------------------------------------------- 用法
+usage() {
+  cat <<'EOF'
+筱玖运维助手 V1.0 — 统一服务器运维 CLI
+
+用法：ops <命令> [参数...]
+
+只读命令（不动系统）
+  ops inspect                系统与磁盘/时间概览
+  ops health                 负载、内存、磁盘、inode、失败服务
+  ops network                IP、路由、监听端口、DNS 配置
+  ops doctor                 inspect + health + network 一次跑完（巡检用）
+  ops time                   时间/时区/NTP 状态
+  ops mirror | ops mirror-check
+                             软件源检测与换源规划（只探测，不改配置）
+  ops mount --device /dev/vdb 挂载规划（只预览 fstab 变更）
+  ops restore --backup <目录> 恢复预览（只展示差异）
+  ops disk [check|status]    原数据盘扩容的只读检查 / 进度查看
+  ops vps [--full]            硬件性能速测：CPU/内存/磁盘/网络下载（只读，不装软件）
+                              --full 再接着跑 ipq + netq，一次出全套评测
+  ops ipq                     IP 质量：风险评分、IP 类型（原生/广播/机房）、邮件端口、
+                              流媒体与 AI 解锁（Netflix/YouTube/ChatGPT/Claude 等）
+  ops netq                    网络体检：BGP 信息、本地策略、接入信息、三网延迟、回程路由、测速
+                              两者默认都不装依赖、不上传报告
+
+会修改系统的命令（必须显式 --apply，多数还需要 root）
+  ops mirror --apply [--source auto|official|aliyun|tuna|ustc] [--yes]
+                             换软件源并刷新索引（自动备份 + 原子写入 + 回滚）
+  ops time --apply [--yes]   启用并校时（chrony/systemd-timesyncd）
+  ops mount --device /dev/vdb --directory /www --apply [--yes]
+                             写 fstab 并挂载数据盘
+  ops restore --backup <目录> --apply [--yes]
+                             回滚本工具生成过的配置备份
+  ops disk apply [--target /www] [--install-deps] [--yes]
+                             原数据盘在线扩容（不格式化，先做快照）
+
+工具箱自身
+  ops self-check             校验引擎哈希、运行环境、目录权限
+  ops log [-n 行数] [--clear] 查看/清空操作日志
+  ops config [show|get K|set K V]
+  ops path                   打印安装目录、配置、日志、状态目录
+  ops version                版本信息
+  ops help [命令]            帮助
+
+通用参数
+  --apply                    执行修改（缺省=只读预览）
+  --dry-run                  强制只读，优先级高于 --apply
+  -y, --yes                  免交互确认（引擎仍会做系统/备份/回滚校验）
+  --no-log                   本次不写日志
+  --config <文件>            指定配置文件
+  --engine py|native         换源引擎：native=事务式 bash 引擎(默认)，py=Python 引擎
+  --install-deps             只对 netq 生效：允许按上游逻辑安装缺失依赖（默认不装）
+  vps 专用：--size MiB（默认 256） --seconds N（默认 3） --disk-dir DIR（默认 /var/tmp）
+            --net-mib N（下载测速数据量，默认 25）
+            --no-net（跳过下载测速） --json（机器可读） --out FILE（报告落盘）
+            --full（接着跑 ipq + netq，一次出全套评测）
+
+示例
+  ops doctor                                  # 上线前巡检
+  ops mirror --source tuna                    # 看换源方案
+  ops mirror --source tuna --apply --yes      # 真正换源
+  ops disk check --target /www                # 扩容前只读检查
+EOF
+}
+
+topic_help() {
+  case "$1" in
+    mirror)     say 'ops mirror [--source auto|official|aliyun|tuna|ustc] [--apply] [--yes] [--engine py|native]'
+                say ''
+                say '  默认只读：探测候选镜像、生成源配置规划，不改 /etc。'
+                say '  加 --apply 才真正写配置并刷新索引；改动前自动快照，失败自动回滚。'
+                say '  仅保留发行版签名校验，不安装软件、不升级软件。'
+                say '  --engine py：改用 Python 引擎（支持 Oracle Linux；native 明确拒绝 RHEL/OL 原生仓库）' ;;
+    disk)       say 'ops disk [check|apply|status] [--target 目录] [--install-deps] [--yes]'
+                say ''
+                say '  只扩大"同一块盘已扩容但分区/文件系统没跟上"的场景；不格式化、不合并新盘。'
+                say '  先做快照，再扩分区与 ext4/xfs；不自动重启、失败不自动缩回。' ;;
+    mount)      say 'ops mount --device /dev/vdX [--directory /www] [--apply] [--yes]'
+                say ''
+                say '  默认只预览。--apply 会写 fstab 并挂载，写入前校验设备/UUID/挂载点。' ;;
+    restore)    say 'ops restore --backup <本工具生成的备份目录> [--apply] [--yes]'
+                say ''
+                say '  只恢复本工具自己生成过的配置备份；配置被后续改过则拒绝覆盖。' ;;
+    vps)        say 'ops vps [--size MiB] [--seconds N] [--disk-dir DIR] [--net-mib N] [--no-net] [--json] [--out FILE] [--full]'
+                say ''
+                say '  硬件速测：系统信息、CPU（sha256 单核/多核）、内存带宽、磁盘顺序读写、网络下载。'
+                say '  只读：不装软件、不改配置、不上报；临时文件结束即删。磁盘默认测 /var/tmp 256 MiB。'
+                say '  缺 fio 用 dd 兜底（无 4k 随机）；缺 sysbench 就不报整数性能。' ;;
+    ipq)        say 'ops ipq [-4|-6] [--json] [--install-deps] [-- 上游参数...]'
+                say ''
+                say '  IP 质量体检：风险评分、IP 类型（原生/广播/机房）、邮件端口、流媒体与 AI 解锁。'
+                say '  默认 -n -p：不装依赖、不上传报告、不生成报告链接。'
+                say '  常用：ops ipq -4（只测 IPv4）、ops ipq --install-deps（先装依赖）。' ;;
+    netq|net)   say 'ops netq [-4|-6] [--json] [--full] [--install-deps] [-- 上游参数...]'
+                say ''
+                say '  IP 质量 + 网络体检：IP 类型/风险评分、流媒体与 AI 解锁、三网延迟与路由、测速。'
+                say '  默认 -n -p：不装依赖、不上传报告、不生成报告链接。'
+                say '  --install-deps 才会装缺失依赖（jq/mtr/iperf3 等），仍需确认。'
+                say '  交互菜单（-M）已改成本地重跑，不再拉远端脚本。' ;;
+    *)          usage ;;
+  esac
+}
+
+# ---------------------------------------------------------------- 参数
+COMMAND=${1:-help}
+shift || true
+
+APPLY=0
+ASSUME_YES=${OPS_YES:-0}
+ENGINE=native
+SOURCE=$OPS_MIRROR_SOURCE
+DEVICE=''
+DIRECTORY=$OPS_DEFAULT_DIR
+BACKUP=''
+INSTALL_DEPS=0
+NET_MIB=25
+LINES=40
+CLEAR=0
+POSITIONAL=()
+JSON=0
+NO_NET=0
+FULL=0
+SIZE=256
+SECS=3
+DISK_DIR=/var/tmp
+OUT_FILE=''
+NETQ_ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply)        APPLY=1 ;;
+    --dry-run)      DRY_RUN=1 ;;
+    -y|--yes)       ASSUME_YES=1 ;;
+    --no-log)       OPS_LOG=0 ;;
+    --config)       [ $# -ge 2 ] || die '--config 需要文件路径'
+                    OPS_CONF=$2
+                    if [ -r "$2" ]; then . "$2"; OPS_CONF_FILE=$2; else die "配置文件不可读：$2"; fi
+                    shift ;;
+    --source|--mirror) [ $# -ge 2 ] || die "$1 需要取值"
+                    SOURCE=$2; shift ;;
+    --engine)       [ $# -ge 2 ] || die '--engine 需要 py 或 native'
+                    ENGINE=$2; shift ;;
+    --device)       [ $# -ge 2 ] || die '--device 需要设备路径'
+                    DEVICE=$2; shift ;;
+    --directory|--target) [ $# -ge 2 ] || die "$1 需要目录"
+                    DIRECTORY=$2; shift ;;
+    --backup)       [ $# -ge 2 ] || die '--backup 需要备份目录'
+                    BACKUP=$2; shift ;;
+    --install-deps) INSTALL_DEPS=1 ;;
+    --json)         JSON=1 ;;
+    --no-net)       NO_NET=1 ;;
+    --full)         FULL=1 ;;
+    --size)         [ $# -ge 2 ] || die '--size 需要 MiB 数'; SIZE=$2; shift ;;
+    --seconds)      [ $# -ge 2 ] || die '--seconds 需要秒数'; SECS=$2; shift ;;
+    --disk-dir)     [ $# -ge 2 ] || die '--disk-dir 需要目录'; DISK_DIR=$2; shift ;;
+    --net-mib)      [ $# -ge 2 ] || die '--net-mib 需要 MiB 数'; NET_MIB=$2; shift ;;
+    --out)          [ $# -ge 2 ] || die '--out 需要文件路径'; OUT_FILE=$2; shift ;;
+    # netq 的上游参数直接透传（-4/-6/-f/-E/-L/-M/-P 无值；-l/-o/-R/-S 带值）
+    -4|-6|-f|-E|-L|-M|-P)  NETQ_ARGS+=("$1") ;;
+    -l|-o|-R|-S)    [ $# -ge 2 ] || die "$1 需要取值"; NETQ_ARGS+=("$1" "$2"); shift ;;
+    -j)             JSON=1 ;;
+    -y)             INSTALL_DEPS=1 ;;
+    -p|-n)          NETQ_ARGS+=("$1") ;;
+    -h|-V)          die "$1 与 ops 自身参数冲突；上游帮助用：ops netq -- --help" ;;
+    -n|--lines)     [ $# -ge 2 ] || die '-n 需要行数'
+                    LINES=$2; shift ;;
+    --clear)        CLEAR=1 ;;
+    -h|--help)      usage; exit 0 ;;
+    --)             shift; POSITIONAL+=("$@"); break ;;
+    -*)             die "未知参数：$1（ops help 看用法）" ;;
+    *)              POSITIONAL+=("$1") ;;
+  esac
+  shift || true
+done
+
+# --dry-run 优先级最高：无论 --apply 写在前后，一律回到只读
+if [ "${DRY_RUN:-0}" = 1 ]; then APPLY=0; fi
+
+# 只读命令不接受 --apply，直接报错而不是默默忽略
+case "$COMMAND" in
+  inspect|health|network|doctor|self-check|path|version|help|log|config|mirror-check|netq|ipq|vps|bench)
+    if [ "$APPLY" = 1 ]; then die "$COMMAND 是只读命令，不接受 --apply"; fi ;;
+esac
+
+# ---------------------------------------------------------------- 主流程
+case "$COMMAND" in
+  help|-h|--help) if [ -n "${POSITIONAL[0]:-}" ]; then topic_help "${POSITIONAL[0]}"; else usage; fi; exit 0 ;;
+  version|--version|-V)
+    require_linux
+    say "筱玖运维助手 V$OPS_VERSION"
+    say "引擎：ops-tools 1.3.0 / ops-mirror 2.0.0 / ops-disk-grow 1.0.0"
+    say "      ops-netq（NetQuality v2026-09-01，本地化：无广告/无远端执行/不上报）"
+    say "      ops-ipq（IPQuality v2026-11-27，同上策略）"
+    say "      ops-bench 1.0.0（自研硬件速测）"
+    say "安装目录：$OPS_HOME" ;;
+
+  path)
+    say "安装目录   $OPS_HOME"
+    say "配置文件   ${OPS_CONF_FILE:-（无，使用内置默认值）}"
+    say "日志目录   $OPS_LOG_DIR"
+    say "状态目录   $OPS_STATE_DIR"
+    say "默认数据盘 $OPS_DEFAULT_DIR" ;;
+
+  config)
+    action=${POSITIONAL[0]:-show}
+    case "$action" in
+      show)
+        hr; say "生效配置（来源：${OPS_CONF_FILE:-内置默认值}）"
+        say "OPS_STATE_DIR      $OPS_STATE_DIR"
+        say "OPS_LOG_DIR        $OPS_LOG_DIR"
+        say "OPS_LOG            $OPS_LOG"
+        say "OPS_DEFAULT_DIR    $OPS_DEFAULT_DIR"
+        say "OPS_MIRROR_SOURCE  $OPS_MIRROR_SOURCE"
+        say "OPS_PYTHON         ${OPS_PYTHON:-（引擎自动探测）}" ;;
+      get)
+        [ -n "${POSITIONAL[1]:-}" ] || die 'config get 需要变量名'
+        eval "value=\${${POSITIONAL[1]}:-}"
+        say "${value:-（未设置）}" ;;
+      set)
+        [ -n "${POSITIONAL[1]:-}" ] && [ -n "${POSITIONAL[2]:-}" ] || die 'config set 需要 变量名 变量值'
+        key=${POSITIONAL[1]}; val=${POSITIONAL[2]}
+        case "$key" in
+          OPS_STATE_DIR|OPS_LOG_DIR|OPS_LOG|OPS_DEFAULT_DIR|OPS_MIRROR_SOURCE|OPS_PYTHON) ;;
+          *) die "只允许设置：OPS_STATE_DIR OPS_LOG_DIR OPS_LOG OPS_DEFAULT_DIR OPS_MIRROR_SOURCE OPS_PYTHON" ;;
+        esac
+        if [ -n "$OPS_CONF_FILE" ] && [ -w "$OPS_CONF_FILE" ]; then
+          target=$OPS_CONF_FILE
+        elif [ "$(id -u)" = 0 ]; then
+          target=/etc/xiajiu-ops/ops.conf; mkdir -p -- /etc/xiajiu-ops
+        else
+          target="${XDG_CONFIG_HOME:-$HOME/.config}/xiajiu-ops/ops.conf"
+          mkdir -p -- "$(dirname -- "$target")"
+        fi
+        [ -f "$target" ] || : >"$target"
+        if grep -qE "^[[:space:]]*$key=" "$target"; then
+          # 用 awk 原位替换，避免 sed -i 在某些发行版上的差异
+          tmp=$(mktemp) && awk -v k="$key" -v v="$val" '
+            $0 ~ "^[[:space:]]*"k"=" { print k"="v; next } { print }
+          ' "$target" >"$tmp" && mv -- "$tmp" "$target"
+        else
+          printf '%s=%s\n' "$key" "$val" >>"$target"
+        fi
+        say "已写入 $target：$key=$val" ;;
+      *) die "config 只支持 show | get <键> | set <键> <值>" ;;
+    esac ;;
+
+  inspect|sysinfo|health|network|doctor)
+    require_linux; require_engines; prepare_log
+    case "$COMMAND" in
+      doctor)
+        mark "doctor"
+        rc=0
+        for part in inspect health network; do
+          hr; say "### $part"; hr
+          run bash "$ENGINE_TOOLS" "$part" || rc=$?
+        done
+        exit $rc ;;
+      sysinfo) action=inspect ;;
+      *)       action=$COMMAND ;;
+    esac
+    mark "$action"
+    run bash "$ENGINE_TOOLS" "$action"
+    exit $? ;;
+
+  time)
+    require_linux; require_engines; prepare_log
+    args=(time)
+    if [ "$APPLY" = 1 ]; then
+      args+=(--apply); [ "$ASSUME_YES" = 1 ] && args+=(--yes)
+      mark "time --apply"
+      say '将启用/校时（可回滚：本命令只改时间同步配置）。'
+    else
+      mark "time (只读)"
+    fi
+    run bash "$ENGINE_TOOLS" "${args[@]}"
+    exit $? ;;
+
+  mirror|mirror-check)
+    require_linux; require_engines; prepare_log
+    if [ "$COMMAND" = mirror-check ]; then APPLY=0; fi
+    case "$SOURCE" in auto|official|aliyun|tuna|ustc) ;; *) die "来源必须为 auto|official|aliyun|tuna|ustc（收到：$SOURCE）" ;; esac
+    case "$ENGINE" in native|py) ;; *) die "--engine 只接受 native 或 py" ;; esac
+
+    if [ "$ENGINE" = py ]; then
+      args=(mirror --mirror "$SOURCE")
+      if [ "$APPLY" = 1 ]; then
+        args+=(--apply); [ "$ASSUME_YES" = 1 ] && args+=(--yes)
+        mark "mirror(py) --mirror $SOURCE --apply"
+      else
+        mark "mirror(py) --mirror $SOURCE (只读)"
+      fi
+      run bash "$ENGINE_TOOLS" "${args[@]}"
+      exit $?
+    fi
+
+    args=(--mirror "$SOURCE")
+    if [ "$APPLY" = 1 ]; then
+      [ "$(id -u)" = 0 ] || die '换源需要 root；当前未修改。'
+      mark "mirror(native) --mirror $SOURCE --apply"
+      say '换源会：备份现有源配置 -> 原子写入 -> 刷新索引校验；失败自动回滚。'
+    else
+      args+=(--check)
+      mark "mirror(native) --mirror $SOURCE --check(只读)"
+    fi
+    run bash "$ENGINE_MIRROR" "${args[@]}"
+    exit $? ;;
+
+  mount)
+    require_linux; require_engines; prepare_log
+    [ -n "$DEVICE" ] || die 'mount 需要 --device，例如 --device /dev/vdb'
+    args=(mount --device "$DEVICE" --directory "$DIRECTORY")
+    if [ "$APPLY" = 1 ]; then
+      args+=(--apply); [ "$ASSUME_YES" = 1 ] && args+=(--yes)
+      mark "mount $DEVICE -> $DIRECTORY --apply"
+    else
+      mark "mount $DEVICE -> $DIRECTORY (只读预览)"
+    fi
+    run bash "$ENGINE_TOOLS" "${args[@]}"
+    exit $? ;;
+
+  restore)
+    require_linux; require_engines; prepare_log
+    [ -n "$BACKUP" ] || die 'restore 需要 --backup <本工具生成的备份目录>'
+    args=(restore --backup "$BACKUP")
+    if [ "$APPLY" = 1 ]; then
+      args+=(--apply); [ "$ASSUME_YES" = 1 ] && args+=(--yes)
+      mark "restore $BACKUP --apply"
+    else
+      mark "restore $BACKUP (只读预览)"
+    fi
+    run bash "$ENGINE_TOOLS" "${args[@]}"
+    exit $? ;;
+
+  disk|grow)
+    require_linux; require_engines; prepare_log
+    action=${POSITIONAL[0]:-check}
+    case "$action" in
+      check|status|apply) ;;
+      *) die "disk 只接受 check | apply | status（收到：$action）" ;;
+    esac
+    # 未写 apply 但带了 --apply：视为 apply
+    if [ "$APPLY" = 1 ] && [ "$action" != apply ]; then action=apply; fi
+    # --dry-run 必须能压住显式写的 apply，否则就只是"看起来只读"
+    if [ "${DRY_RUN:-0}" = 1 ] && [ "$action" = apply ]; then
+      action=check
+      say '（--dry-run：apply 已降级为只读检查，未触碰磁盘）'
+    fi
+    args=("$action")
+    [ -n "$DIRECTORY" ] && args+=(--target "$DIRECTORY")
+    [ "$INSTALL_DEPS" = 1 ] && args+=(--install-deps)
+    if [ "$action" = apply ]; then
+      [ "$(id -u)" = 0 ] || die '扩容需要 root；当前未修改。'
+      [ "$ASSUME_YES" = 1 ] && args+=(--yes)
+      mark "disk apply --target $DIRECTORY"
+      say '扩容会先做快照，再扩大原分区与文件系统；不格式化、不卸载、不重启。'
+    else
+      mark "disk $action --target $DIRECTORY (只读)"
+    fi
+    run bash "$ENGINE_GROW" "${args[@]}"
+    exit $? ;;
+
+  netq)
+    require_linux; require_engines; prepare_log
+    args=()
+    if [ "$INSTALL_DEPS" = 1 ]; then
+      mark "netq（允许安装依赖）"
+      say '允许按上游逻辑安装缺失依赖（jq/curl/imagemagick/mtr/iperf3/stun/bc）；装完继续检测。'
+    else
+      args+=(-n)
+      mark "netq（-n：不装依赖）"
+    fi
+    case " ${NETQ_ARGS[*]-} " in
+      *" -p "*) : ;;
+      *) args+=(-p) ;;
+    esac
+    [ "$JSON" = 1 ] && args+=(-j)
+    if [ -n "${NETQ_ARGS[0]:-}" ]; then args+=(${NETQ_ARGS[@]+"${NETQ_ARGS[@]}"}); fi
+    if [ -n "${POSITIONAL[0]:-}" ]; then args+=(${POSITIONAL[@]+"${POSITIONAL[@]}"}); fi
+    say '默认隐私模式 -p：结果不上传、不生成报告链接；IP 只在本机展示。'
+    run bash "$ENGINE_NETQ" "${args[@]}"
+    exit $? ;;
+
+  ipq)
+    require_linux; require_engines; prepare_log
+    args=()
+    if [ "$INSTALL_DEPS" = 1 ]; then
+      mark "ipq（允许安装依赖）"
+      say '允许按上游逻辑安装缺失依赖；装完继续检测。'
+    else
+      args+=(-n)
+      mark "ipq（-n：不装依赖）"
+    fi
+    case " ${NETQ_ARGS[*]-} " in
+      *" -p "*) : ;;
+      *) args+=(-p) ;;
+    esac
+    [ "$JSON" = 1 ] && args+=(-j)
+    if [ -n "${NETQ_ARGS[0]:-}" ]; then args+=(${NETQ_ARGS[@]+"${NETQ_ARGS[@]}"}); fi
+    if [ -n "${POSITIONAL[0]:-}" ]; then args+=(${POSITIONAL[@]+"${POSITIONAL[@]}"}); fi
+    say '默认隐私模式 -p：结果不上传、不生成报告链接。'
+    run bash "$ENGINE_IPQ" "${args[@]}"
+    exit $? ;;
+
+  vps|bench)
+    require_linux; require_engines; prepare_log
+    py=$(ops_python) || die '需要 python3（CentOS 7 可用 /usr/libexec/platform-python）'
+    args=(--disk-dir "$DISK_DIR" --size "$SIZE" --seconds "$SECS" --net-mib "$NET_MIB")
+    [ "$NO_NET" = 1 ] && args+=(--no-net)
+    [ "$JSON" = 1 ] && args+=(--json)
+    [ -n "$OUT_FILE" ] && args+=(--out "$OUT_FILE")
+    if [ "$JSON" = 1 ]; then mark "vps --json"; else mark "vps"; fi
+    run "$py" "$ENGINE_BENCH" "${args[@]}"
+    rc=$?
+    if [ "$FULL" = 1 ] && [ "$JSON" = 0 ]; then
+      hr; say '### 2/3 IP 质量（ipq · 隐私模式 · 不装依赖）'; hr
+      run bash "$ENGINE_IPQ" -n -p || rc=1
+      hr; say '### 3/3 网络体检（netq · 隐私模式 · 不装依赖）'; hr
+      run bash "$ENGINE_NETQ" -n -p || rc=1
+    fi
+    exit $rc ;;
+
+  self-check|verify)
+    failures=0
+    say "筱玖运维助手 V$OPS_VERSION 自检"
+    hr
+    say "内核/发行版：$(uname -s) $(uname -r) $(uname -m)"
+    if [ -r /etc/os-release ]; then . /etc/os-release; say "发行版：${PRETTY_NAME:-$ID $VERSION_ID}"; fi
+    say "bash：${BASH_VERSION}"
+    if command -v python3 >/dev/null 2>&1; then say "python3：$(python3 -V 2>&1)"
+    elif [ -x /usr/libexec/platform-python ]; then say "python3：platform-python $(/usr/libexec/platform-python -V 2>&1)"
+    else warn '缺少 python3（CentOS 7 可用 /usr/libexec/platform-python；其余引擎需要 3.5+)'; failures=$((failures+1)); fi
+
+    say ''
+    if ( cd -- "$LIBEXEC" && sha256sum -c MANIFEST.sha256 >/dev/null 2>&1 ); then
+      say '引擎哈希：与构建清单一致 ✔'
+    else
+      warn '引擎哈希不一致或缺少清单，可能被改动过；建议重新 ./build.sh'; failures=$((failures+1))
+    fi
+    for f in "$ENGINE_TOOLS" "$ENGINE_MIRROR" "$ENGINE_GROW" "$ENGINE_NETQ" "$ENGINE_BENCH"; do
+      [ -x "$f" ] && say "可执行：$(basename "$f") ✔" || { warn "不可执行：$f"; failures=$((failures+1)); }
+    done
+    say ''
+    prepare_log
+    say "配置来源：${OPS_CONF_FILE:-内置默认值}"
+    say "日志目录：$OPS_LOG_DIR $([ "$OPS_LOGGING" = 1 ] && echo '（可写 ✔）' || echo '（不可写，本次降级为不记录）')"
+    [ -w "$OPS_STATE_DIR" ] && say "状态目录：$OPS_STATE_DIR 可写 ✔" || say "状态目录：$OPS_STATE_DIR 尚未创建（首次修改类命令会创建）"
+    say ''
+    if [ "$failures" = 0 ]; then say '自检通过。'; exit 0; else warn "自检发现 $failures 项问题。"; exit 1; fi ;;
+
+  log)
+    prepare_log
+    [ "$OPS_LOGGING" = 1 ] || die '日志不可写'
+    if [ "$CLEAR" = 1 ]; then
+      : >"$OPS_LOG_FILE"; say "已清空 $OPS_LOG_FILE"; exit 0
+    fi
+    say "日志：$OPS_LOG_FILE"
+    hr
+    tail -n "$LINES" -- "$OPS_LOG_FILE" 2>/dev/null || say '（暂无记录）'
+    exit 0 ;;
+
+  *) die "未知命令：$COMMAND（ops help 看全部命令）" ;;
+esac
+
+exit 0

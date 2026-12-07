@@ -1,0 +1,8 @@
+# 构建产物与上游源码不入库
+vendor/
+libexec/
+dist/
+__pycache__/
+*.pyc
+*.part
+.DS_Store
