@@ -9,9 +9,6 @@
 ## 30 秒上手
 
 ```bash
-# 第一次构建前先取上游脚本（本仓库不存第三方源码）
-./fetch-upstream.sh
-
 # 直接跑（不用安装）
 ./build.sh
 ./bin/ops help
@@ -118,10 +115,6 @@ ops netq -- -h                # 看上游全部参数
 - `ipq` / `netq` 分别来自 [IPQuality](https://github.com/xykt/IPQuality) 与 [NetQuality](https://github.com/xykt/NetQuality)（均 AGPL-3.0），已做本地化：关闭广告拉取、关闭 hit 计数器、去掉远端管道安装、交互菜单改本地重跑；**默认 `-n -p`**：不自动装依赖、不上传结果、不生成报告链接。
 - `vps` 是本工具箱自研（不引入带自动更新 / 埋点 / 无提示装包的上游综合脚本），只读测量、临时文件结束即删；缺 `fio` 用 `dd` 兜底，缺工具就写「未测」。
 - 两个命令都是只读，带 `--apply` 会直接报错退出。
-
-## 第三方组件
-
-本仓库不包含任何第三方源码：构建前由 `fetch-upstream.sh` 按固定 sha256 从上游获取。上游许可、修改范围与使用限制见 [THIRD_PARTY_NOTICE.md](THIRD_PARTY_NOTICE.md)。
 
 ## 注意
 

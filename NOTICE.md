@@ -12,11 +12,11 @@
 | `vendor/NetQuality-net.sh` | `https://Net.Check.Place` → `raw.githubusercontent.com/xykt/NetQuality/main/net.sh` | v2026-09-01 | `6c40fe1ae40d969255cb63075c94882733b82ba43831341eb1aadeea7b1fbfcd` |
 | `vendor/IPQuality-ip.sh` | `https://IP.Check.Place` → `raw.githubusercontent.com/xykt/IPQuality/main/ip.sh` | v2026-11-27 | `5dd9e105cbf39bcbcf4143339ae9c2a6335a123690135097847e8b39b9c2a8ea` |
 
-NetQuality 与 IPQuality 均采用 **AGPL-3.0**（许可证全文由 `fetch-upstream.sh` 随上游落盘（`vendor/NetQuality-LICENSE.txt`、`vendor/IPQuality-LICENSE.txt`））。按 AGPL 要求：本目录保留了修改前原件、修改点在 `patches/localize.py` 的 `NETQ_RULES` / `IPQ_RULES` 中逐条可查、许可证随上游获取。若将来以网络服务形式对外提供本修改版，需同时提供对应源码。
+NetQuality 与 IPQuality 均采用 **AGPL-3.0**（许可证全文见 `vendor/NetQuality-LICENSE.txt`、`vendor/IPQuality-LICENSE.txt`）。按 AGPL 要求：本目录保留了修改前原件、修改点在 `patches/localize.py` 的 `NETQ_RULES` / `IPQ_RULES` 中逐条可查、许可证随包分发。若将来以网络服务形式对外提供本修改版，需同时提供对应源码。
 
 - 来源站点：`https://www.zeyuyun.com/addons?_plugin=29&_controller=server_tools&_action=index`（站点名：泽御云 zeyuyun.com）
 - 抓取时间：2026-12-07。三个文件的 sha256 与站点页面公布的校验值逐一比对一致。
-- 本仓库不保存上游源码：`vendor/` 已被 `.gitignore` 排除，构建前由 `fetch-upstream.sh` 按固定 sha256 拉取并生成 `vendor/MANIFEST.sha256` 校验清单。
+- `vendor/` 里保存的是**字节未改动**的上游原件，`vendor/MANIFEST.sha256` 是可复现的校验清单。
 
 ## 怎么从页面拿到的（可复现）
 
